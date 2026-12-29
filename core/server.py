@@ -2,6 +2,7 @@
 # Startup warning filters must be installed before importing FastMCP/Authlib dependencies.
 import asyncio
 import hashlib
+import hmac
 import logging
 import os
 from typing import List, Optional
@@ -209,6 +210,48 @@ def _compute_scope_fingerprint() -> str:
     return hashlib.sha256(scopes_str.encode()).hexdigest()[:12]
 
 
+class ApiKeyMiddleware:
+    """Require a fixed secret in the ``x-api-key`` header when MCP_API_KEY is set.
+
+    Unset MCP_API_KEY = previous behaviour (no check), so this can be deployed first
+    and switched on per service. Open paths: health checks, Google's sign-in return,
+    and attachment links (random one-time ids).
+    """
+
+    OPEN_PATHS = {"/", "/health", "/oauth2callback"}
+
+    def __init__(self, app: ASGIApp, key: str = "") -> None:
+        self.app = app
+        self.key = key.strip().encode()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope.get("path", "")
+        if (
+            scope["type"] != "http"
+            or not self.key
+            or path in self.OPEN_PATHS
+            or path.startswith("/attachments/")
+        ):
+            await self.app(scope, receive, send)
+            return
+        supplied = dict(scope.get("headers") or []).get(b"x-api-key", b"").strip()
+        if hmac.compare_digest(supplied, self.key):
+            await self.app(scope, receive, send)
+            return
+        body = b'{"error": "unauthorized"}'
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
 # Custom FastMCP that adds secure middleware stack for OAuth 2.1
 class SecureFastMCP(FastMCP):
     def http_app(self, **kwargs) -> "Starlette":
@@ -221,6 +264,11 @@ class SecureFastMCP(FastMCP):
 
         # Session Management - extracts session info for MCP context
         app.user_middleware.insert(2, session_middleware)
+
+        # Outermost: shared-secret check (active only when MCP_API_KEY is set)
+        app.user_middleware.insert(
+            0, Middleware(ApiKeyMiddleware, key=os.getenv("MCP_API_KEY", ""))
+        )
 
         # Rebuild middleware stack
         app.middleware_stack = app.build_middleware_stack()
